@@ -99,8 +99,12 @@ object AnyCyCleConfig {
     //  - half_* 半圆：一个"组合环"分两段 180°，上半/左上/右上段 = 嵌套顺序中
     //    靠前的 SIM，另一段 = 另一张 SIM；WiFi 按嵌套顺序独立成完整圆环，
     //    套在组合环内侧或外侧 —— 最终两个环，其中一环是两张 SIM 的信号。
-    //  - tri / tri_i 三叉星辉：单环分三段 120°，按嵌套顺序依次绑定
-    //    WiFi、SIM1、SIM2 —— 三源同环，无嵌套。
+    //  - tri / tri_i 三叉星辉（正向 / 倒置）：单环，固定几何、不叠加旋转与缺口、
+    //    不使用嵌套顺序。WiFi 占垂直对称位（正向在下、倒置在上，两端向中间对称填充），
+    //    SIM1 占左侧（顺时针自下而上），SIM2 占右侧（逆时针自下而上）。
+    //    按"真正可用的源"数量自适应：3 源 = 三段 120° 首尾相接；2 源 = 整圆按垂直
+    //    中线分左右半圆（按 SIM1 > SIM2 > WiFi 优先级，靠前占左、靠后占右）；
+    //    1 源 = 整圆自正下方向两侧对称向上填充。
     // ------------------------------------------------------------------
 
     /** 套环：三环嵌套（默认，与旧版行为一致） */
@@ -118,10 +122,10 @@ object AnyCyCleConfig {
     /** 右上左下半圆：组合环右上段+左下段，缺口沿左上-右下对角线 */
     const val LAYOUT_HALF_D2 = "half_d2"
 
-    /** 三叉星辉：三段 120° 排布如三叉星辉外圆（缺口朝三个叉，一个朝上） */
+    /** 三叉星辉 · 正向：一叉朝上（WiFi 正下对称位、SIM1 左上、SIM2 右上） */
     const val LAYOUT_TRI = "tri"
 
-    /** 三叉星辉倒置：上式整体旋转 180°（一个叉朝下） */
+    /** 三叉星辉 · 倒置：一叉朝下（WiFi 正上对称位、SIM1 左下、SIM2 右下） */
     const val LAYOUT_TRI_I = "tri_i"
 
     /** 全部合法布局 id（App 端选择列表 / Hook 端解析兜底用） */
@@ -137,12 +141,12 @@ object AnyCyCleConfig {
     const val KEY_LAYOUT_ROTATION_DEG = "layout_rotation_deg"
     const val KEY_LAYOUT_GAP_DEG = "layout_gap_deg"
 
-    /** 布局自由旋转（度，12 点起顺时针，叠加在预设之上；0-360） */
+    /** 布局自由旋转（度，12 点起顺时针，叠加在预设之上；0-360；仅半圆布局使用，三叉星辉固定不旋转） */
     const val DEFAULT_ROTATION_DEG = 0f
     const val ROTATION_MIN_DEG = 0f
     const val ROTATION_MAX_DEG = 360f
 
-    /** 缺口宽度（度）：半圆/三叉布局相邻两段之间的空隙；0 = 首尾相接 */
+    /** 缺口宽度（度）：半圆布局相邻两段之间的空隙（0 = 首尾相接）；三叉星辉按设计图固定无缺口，不使用此值 */
     const val DEFAULT_GAP_DEG = 8f
     const val GAP_MIN_DEG = 0f
     const val GAP_MAX_DEG = 30f

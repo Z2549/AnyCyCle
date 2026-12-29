@@ -501,7 +501,8 @@ private fun HomePage(
             LayoutRow(cfg = cfg, enabled = serviceBound, commitWith = commitWith)
             val isTri = cfg.layoutMode == AnyCyCleConfig.LAYOUT_TRI ||
                 cfg.layoutMode == AnyCyCleConfig.LAYOUT_TRI_I
-            if (cfg.layoutMode != AnyCyCleConfig.LAYOUT_NESTED) {
+            // 旋转/缺口仅半圆布局使用；三叉星辉按设计图固定几何，不提供这两项
+            if (cfg.layoutMode != AnyCyCleConfig.LAYOUT_NESTED && !isTri) {
                 SliderRow(
                     label = "布局旋转",
                     value = cfg.layoutRotationDeg,
@@ -526,10 +527,13 @@ private fun HomePage(
                         it.putFloat(AnyCyCleConfig.KEY_LAYOUT_GAP_DEG, v)
                     }
                 }
+            }
+            if (cfg.layoutMode != AnyCyCleConfig.LAYOUT_NESTED) {
                 Text(
                     if (isTri) {
-                        "三叉星辉：单环三段，依次为 WiFi、SIM 1、SIM 2（按嵌套顺序）；" +
-                            "每段独立显示对应信号的档位"
+                        "三叉星辉（固定，不随嵌套顺序/旋转/缺口变化）：WiFi 在正下方（倒置时正上方）对称位，" +
+                            "SIM 1 在左、SIM 2 在右。三源 = 三段各 120°；两源 = 左右半圆（按 SIM 1、SIM 2、WiFi 优先级，靠前在左）；" +
+                            "单源 = 整圆自下方向上对称填充"
                     } else {
                         "半圆：两段依次为嵌套顺序中靠前的 SIM 与另一张 SIM；" +
                             "WiFi 独立成环，按嵌套顺序套在组合环内侧或外侧"
@@ -540,9 +544,12 @@ private fun HomePage(
                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 8.dp),
                 )
             }
-            OrderSlot("内环（最先贴孔）", 0, cfg.ringOrder, serviceBound) { setOrderSlot(0, it) }
-            OrderSlot("中环", 1, cfg.ringOrder, serviceBound) { setOrderSlot(1, it) }
-            OrderSlot("外环", 2, cfg.ringOrder, serviceBound) { setOrderSlot(2, it) }
+            // 嵌套顺序仅套环 / 半圆布局使用；三叉星辉位置固定，不展示以免误导
+            if (!isTri) {
+                OrderSlot("内环（最先贴孔）", 0, cfg.ringOrder, serviceBound) { setOrderSlot(0, it) }
+                OrderSlot("中环", 1, cfg.ringOrder, serviceBound) { setOrderSlot(1, it) }
+                OrderSlot("外环", 2, cfg.ringOrder, serviceBound) { setOrderSlot(2, it) }
+            }
         }
 
         SmallTitle(text = "状态栏图标")
@@ -1327,7 +1334,7 @@ private val layoutOptions: List<Pair<String, String>> = listOf(
     AnyCyCleConfig.LAYOUT_HALF_H to "左右半圆 · 双卡组合",
     AnyCyCleConfig.LAYOUT_HALF_D1 to "左上右下半圆 · 双卡组合",
     AnyCyCleConfig.LAYOUT_HALF_D2 to "右上左下半圆 · 双卡组合",
-    AnyCyCleConfig.LAYOUT_TRI to "三叉星辉 · 三源同环",
+    AnyCyCleConfig.LAYOUT_TRI to "三叉星辉 · 正向",
     AnyCyCleConfig.LAYOUT_TRI_I to "三叉星辉 · 倒置",
 )
 
@@ -1338,7 +1345,8 @@ private fun layoutLabel(id: String): String =
  * 环布局选择行（全局布局，多源共环）：
  *  - 套环 = 每个信号源独占一层完整圆（旧版行为）；
  *  - 半圆 = 两张 SIM 分占两段 180°，WiFi 独立成环（内外由嵌套顺序决定）；
- *  - 三叉星辉 = WiFi/SIM1/SIM2 三源同环（三段 120°）。
+ *  - 三叉星辉 = 固定几何（不随嵌套顺序/旋转/缺口）：WiFi 对称位、SIM1 左、SIM2 右；
+ *    按可用源数量自动呈现三叉三段 / 左右半圆 / 整圆对称填充。
  */
 @Composable
 private fun LayoutRow(
@@ -1358,7 +1366,8 @@ private fun LayoutRow(
         OverlayDialog(
             show = true,
             title = "选择环布局",
-            summary = "半圆 = 两张 SIM 分占两段、WiFi 独立成环（内外按嵌套顺序）；三叉星辉 = WiFi/SIM 1/SIM 2 三源同环",
+            summary = "半圆 = 两张 SIM 分占两段、WiFi 独立成环（内外按嵌套顺序）；" +
+                "三叉星辉 = WiFi/SIM 1/SIM 2 同环，WiFi 对称位、SIM 1 左、SIM 2 右（随可用源数量自适应三叉/左右半圆/整圆）",
             onDismissRequest = { showPicker = false },
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {

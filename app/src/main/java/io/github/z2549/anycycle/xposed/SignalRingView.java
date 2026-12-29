@@ -106,23 +106,31 @@ public class SignalRingView extends View {
         }
     }
 
+    /** 分段弧的填充方向 */
+    private static final int FILL_CW = 0;   // 从弧起点（顺时针端）出发，顺时针推进
+    private static final int FILL_CCW = 1;  // 从弧终点（逆时针端）出发，逆时针推进（自下而上）
+    private static final int FILL_SYM = 2;  // 从弧两端同时向弧中点对称推进
+
     /**
      * 绘制层计划：布局引擎把信号源分配到"层/段"上。
      * 一层 = 从挖孔边缘向外堆叠的一个半径位置；层内按段序画 1~3 段弧，
-     * 每段绑定一个信号源（半圆组合环 = 2 段、三叉 = 3 段、套环 = 每层 1 段整圆）。
+     * 每段绑定一个信号源（半圆组合环 = 2 段、三叉 = 1~3 段、套环 = 每层 1 段整圆）。
      */
     private static final class LayerPlan {
         /** 每段对应的源 id（RING_*），按段序 */
         final int[] ringIds;
-        /** 每段弧中心角（12 点起顺时针，含布局旋转；整圆时长度 1、值 0） */
-        final float[] centers;
-        /** 段弧长（度）；整圆 = 360 */
-        final float spanDeg;
+        /** 每段弧起点（时钟角：12 点 = 0°，顺时针为正） */
+        final float[] starts;
+        /** 每段弧长（度）；整圆 = 360 */
+        final float[] spans;
+        /** 每段填充方向：FILL_* */
+        final int[] fills;
 
-        LayerPlan(int[] ringIds, float[] centers, float spanDeg) {
+        LayerPlan(int[] ringIds, float[] starts, float[] spans, int[] fills) {
             this.ringIds = ringIds;
-            this.centers = centers;
-            this.spanDeg = spanDeg;
+            this.starts = starts;
+            this.spans = spans;
+            this.fills = fills;
         }
     }
 
@@ -138,7 +146,7 @@ public class SignalRingView extends View {
     private volatile int dividerColor = 0xFF000000;
     /** 嵌套顺序（内 → 外），元素为 RING_*，必须是三者的完整排列 */
     private volatile int[] ringOrder = new int[]{RING_WIFI, RING_SIM1, RING_SIM2};
-    /** 环布局（LAYOUT_* 常量）与布局级旋转/缺口宽度（半圆、三叉布局用） */
+    /** 环布局（LAYOUT_* 常量）与布局级旋转/缺口宽度（仅半圆布局用；三叉星辉固定几何） */
     private volatile int layoutMode = LAYOUT_NESTED;
     private volatile float layoutRotDeg = 0f;
     private volatile float layoutGapDeg = 8f;
@@ -617,14 +625,18 @@ public class SignalRingView extends View {
         //  - 最内层内缘贴着摄像头挖孔边缘（仅留 EDGE_GAP 微隙，视觉"紧贴"）；
         //  - 后一层内缘贴着前一层外缘（RING_GAP=0，互相紧贴）；
         //  - 调整任意环粗细时圆心不动、该环向外扩展 —— 内缘位置不变，永不遮挡摄像头。
-        // 套环布局每层一个源；半圆/三叉布局由 planLayers 把多个源分配到同一层的
+        // 套环布局每层一个源；半圆布局由 planLayers、三叉星辉由 planTriLayers 把多个源分配到同一层
         // 不同段上（多源共环），层间几何不变。
         float cursor = cutoutRadiusPx() + dp(EDGE_GAP_DP);
 
         int m = mask;
         float divW = dividerWidthDp * density;
         boolean drewAny = false;
-        ArrayList<LayerPlan> layers = planLayers(enabledSources(m), ringOrder);
+        // 三叉星辉：几何随"真正可用的源"数量自适应（3 源三叉 / 2 源左右半圆 / 1 源整圆）；
+        // 其余布局按显示开关静态分层，档位缺失的段跳过绘制。
+        ArrayList<LayerPlan> layers = isTriLayout(layoutMode)
+                ? planTriLayers(activeSourcesForTri(m))
+                : planLayers(enabledSources(m), ringOrder);
         for (int li = 0; li < layers.size(); li++) {
             LayerPlan lp = layers.get(li);
             // 本层可见段（level >= 0）；全部无数据则整层跳过
@@ -654,7 +666,8 @@ public class SignalRingView extends View {
                 int level = levelOf(lp.ringIds[i], m);
                 RingConf conf = confOf(lp.ringIds[i]);
                 if (conf == null || level < 0) continue;
-                drawSeg(canvas, cx, cy, radius, stroke, conf, level, lp.centers[i], lp.spanDeg);
+                drawSeg(canvas, cx, cy, radius, stroke, conf, level,
+                        lp.starts[i], lp.spans[i], lp.fills[i]);
             }
             cursor = radius + stroke / 2f + dp(RING_GAP_DP);
             drewAny = true;
@@ -665,33 +678,23 @@ public class SignalRingView extends View {
     // 布局引擎：把信号源分配到"层/段"（多源共环）
     // ------------------------------------------------------------------
 
+    private static boolean isTriLayout(int layout) {
+        return layout == LAYOUT_TRI || layout == LAYOUT_TRI_I;
+    }
+
     /**
      * 生成层计划（第 0 层最内）：
      *  - nested：每个启用源独占一层完整圆，层序 = 嵌套顺序；
      *  - half_*：SIM1+SIM2 组合环（两段 180°，段 0 = 嵌套顺序中靠前的 SIM）
      *            + WiFi 完整圆层（WiFi 在嵌套顺序中排在两张 SIM 之前 → 组合环内侧，否则外侧）；
-     *  - tri / tri_i：单层三段 120°，按嵌套顺序依次绑定 WiFi、SIM1、SIM2（三源同环）。
-     * 所有段中心角已叠加布局旋转（12 点起顺时针）。
+     *  - tri / tri_i：由 planTriLayers 单独生成（固定几何，不受嵌套顺序/旋转/缺口影响）。
+     * 仅 half_* 使用布局旋转与缺口宽度。
      */
     private ArrayList<LayerPlan> planLayers(boolean[] en, int[] order) {
         ArrayList<LayerPlan> out = new ArrayList<LayerPlan>();
         float rot = layoutRotDeg;
         float gap = clamp(layoutGapDeg, 0f, 30f);
         int layout = layoutMode;
-
-        if (layout == LAYOUT_TRI || layout == LAYOUT_TRI_I) {
-            // 三叉星辉：tri 缺口朝三叉（一叉朝上）→ 段中心 60/180/300；
-            // tri_i = 整体旋转 180° → 段中心 120/240/0
-            float base = layout == LAYOUT_TRI ? 60f : 120f;
-            int[] ids = new int[3];
-            float[] centers = new float[3];
-            for (int i = 0; i < 3; i++) {
-                ids[i] = order[i];
-                centers[i] = normDeg(base + i * 120f + rot);
-            }
-            out.add(new LayerPlan(ids, centers, 120f - Math.min(gap, 118f)));
-            return out;
-        }
 
         if (layout != LAYOUT_NESTED) {
             // half_*：SIM 组合环两段 180°，段 0 = 嵌套顺序中靠前的 SIM
@@ -712,9 +715,19 @@ public class SignalRingView extends View {
             int[] comboIds = rank1 < rank2
                     ? new int[]{RING_SIM1, RING_SIM2}
                     : new int[]{RING_SIM2, RING_SIM1};
-            float[] comboCenters = new float[]{normDeg(c0 + rot), normDeg(c1 + rot)};
-            LayerPlan combo = new LayerPlan(comboIds, comboCenters, 180f - Math.min(gap, 178f));
-            LayerPlan wifi = new LayerPlan(new int[]{RING_WIFI}, new float[]{normDeg(rot)}, 360f);
+            float span = 180f - Math.min(gap, 178f);
+            float s0 = normDeg(c0 + rot) - span / 2f;
+            float s1 = normDeg(c1 + rot) - span / 2f;
+            LayerPlan combo = new LayerPlan(
+                    comboIds,
+                    new float[]{s0, s1},
+                    new float[]{span, span},
+                    new int[]{FILL_CW, FILL_CW});
+            LayerPlan wifi = new LayerPlan(
+                    new int[]{RING_WIFI},
+                    new float[]{0f},
+                    new float[]{360f},
+                    new int[]{FILL_CW});
 
             // WiFi 内外：WiFi 在嵌套顺序中的位次比启用 SIM 的最小位次更靠前 → 内侧
             int rankW = orderIndex(order, RING_WIFI);
@@ -740,9 +753,84 @@ public class SignalRingView extends View {
         // nested：每个启用源独占一层完整圆
         for (int i = 0; i < order.length; i++) {
             if (!en[order[i]]) continue;
-            out.add(new LayerPlan(new int[]{order[i]}, new float[]{0f}, 360f));
+            out.add(new LayerPlan(
+                    new int[]{order[i]},
+                    new float[]{0f},
+                    new float[]{360f},
+                    new int[]{FILL_CW}));
         }
         return out;
+    }
+
+    /**
+     * 三叉星辉（固定几何，完全按设计图，不叠加旋转/缺口；嵌套顺序不参与）：
+     *
+     * 源固定位次：
+     *  - WiFi → 正中垂直对称位（正向在下、倒置在上），两端向中间对称填充；
+     *  - SIM1 → 左侧位（正向左上 240°→360°、倒置左下 180°→300°），顺时针自下而上填充；
+     *  - SIM2 → 右侧位（正向右上 120°→0°、倒置右下 180°→60°），逆时针自下而上填充。
+     *
+     * 可用源数量决定形态（设计图第二、三行）：
+     *  - 3 源：三叉三段各 120°，首尾相接；
+     *  - 2 源：整圆按垂直中线分成左右半圆（左 180°→360° 顺时针、右 180°→0° 逆时针），
+     *          按 SIM1 > SIM2 > WiFi 优先级，靠前占左半、靠后占右半；
+     *  - 1 源：整圆，自正下方（6 点）向左右两侧对称向上填充，到 12 点满格。
+     *
+     * 角度为时钟角：12 点 = 0°，顺时针为正。
+     */
+    private ArrayList<LayerPlan> planTriLayers(boolean[] en) {
+        ArrayList<LayerPlan> out = new ArrayList<LayerPlan>();
+        // 固定优先级：SIM1 > SIM2 > WiFi
+        int[] active = new int[3];
+        int n = 0;
+        if (en[RING_SIM1]) active[n++] = RING_SIM1;
+        if (en[RING_SIM2]) active[n++] = RING_SIM2;
+        if (en[RING_WIFI]) active[n++] = RING_WIFI;
+        if (n == 0) return out;
+
+        LayerPlan plan;
+        if (n >= 3) {
+            if (layoutMode == LAYOUT_TRI_I) {
+                // 倒置：一叉朝下；SIM1 左下、SIM2 右下、WiFi 正上（对称位）
+                plan = new LayerPlan(
+                        new int[]{RING_SIM2, RING_SIM1, RING_WIFI},
+                        new float[]{60f, 180f, 300f},
+                        new float[]{120f, 120f, 120f},
+                        new int[]{FILL_CCW, FILL_CW, FILL_SYM});
+            } else {
+                // 正向：一叉朝上；SIM1 左上、SIM2 右上、WiFi 正下（对称位）
+                plan = new LayerPlan(
+                        new int[]{RING_SIM2, RING_SIM1, RING_WIFI},
+                        new float[]{0f, 240f, 120f},
+                        new float[]{120f, 120f, 120f},
+                        new int[]{FILL_CCW, FILL_CW, FILL_SYM});
+            }
+        } else if (n == 2) {
+            // 双源：左右半圆（正向/倒置一致）；靠前（优先级高）占左半，靠后占右半
+            plan = new LayerPlan(
+                    new int[]{active[0], active[1]},
+                    new float[]{180f, 0f},
+                    new float[]{180f, 180f},
+                    new int[]{FILL_CW, FILL_CCW});
+        } else {
+            // 单源：整圆，从正下方向两侧对称填充
+            plan = new LayerPlan(
+                    new int[]{active[0]},
+                    new float[]{180f},
+                    new float[]{360f},
+                    new int[]{FILL_SYM});
+        }
+        out.add(plan);
+        return out;
+    }
+
+    /** 三叉星辉的"真正可用源"：显示开关打开且当前档位有效（>=0）：[wifi, sim1, sim2] */
+    private boolean[] activeSourcesForTri(int m) {
+        return new boolean[]{
+                (m & BIT_WIFI) != 0 && wifiLevel >= 0,
+                (m & BIT_SIM1) != 0 && sim1Level >= 0,
+                (m & BIT_SIM2) != 0 && sim2Level >= 0,
+        };
     }
 
     /** 源 id 在嵌套顺序中的位次（order 恒为完整排列，必命中） */
@@ -797,13 +885,15 @@ public class SignalRingView extends View {
     }
 
     /**
-     * 画一层的一段弧。
-     * spanDeg ≥ 359 视为整圆（轨道整圆 + 进度弧 12 点起顺时针 level×90°）；
-     * 分段模式：轨道 = 段弧（该源颜色 15% alpha），进度弧 = 档位比例 × 段弧，
-     * 从段起点（center - span/2）顺时针推进 —— 每段独立表达自己源的档位。
+     * 画一层的一段弧（每段独立表达自己源的档位）。
+     * startDeg = 弧起点（时钟角：12 点 = 0°、顺时针为正），spanDeg = 弧长（整圆 360）。
+     * 轨道 = 整段弧（该源颜色 15% alpha）；进度总长 = spanDeg × level / 4，按 fill 方向推进：
+     *  - FILL_CW  ：从起点顺时针推进；
+     *  - FILL_CCW ：从终点逆时针推进（右侧弧自下而上）；
+     *  - FILL_SYM ：从弧两端同时向中点对称推进（每端走进度的一半）。
      */
     private void drawSeg(Canvas canvas, float cx, float cy, float radius, float stroke,
-                         RingConf conf, int level, float centerDeg, float spanDeg) {
+                         RingConf conf, int level, float startDeg, float spanDeg, int fill) {
         if (conf == null || level < 0) return;
         radius = Math.max(radius, stroke / 2f + 1f);
 
@@ -812,33 +902,32 @@ public class SignalRingView extends View {
 
         paint.setStrokeWidth(stroke);
         paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeCap(Paint.Cap.ROUND);
 
         int clamped = Math.max(0, Math.min(level, 4));
+        boolean fullCircle = spanDeg >= 359.5f;
+        // 时钟角 → Canvas 角：Android drawArc 0° = 3 点钟、顺时针为正，12 点 = -90°
+        float startCanvas = startDeg - 90f;
 
-        // 整圆（套环）：原逻辑不变
-        if (spanDeg >= 359f) {
-            if (conf.showTrack) {
-                int alpha = (int) (Color.alpha(color) * 0.15f) & 0xFF;
-                paint.setColor((color & 0x00FFFFFF) | (alpha << 24));
-                canvas.drawArc(ringRect, 0f, 360f, false, paint);
-            }
-            paint.setColor(color);
-            // 进度弧：从 12 点方向顺时针，档位 0-4 → 0-360 度
-            canvas.drawArc(ringRect, -90f, clamped * 90f, false, paint);
-            return;
-        }
-
-        // 分段：Android drawArc 0° = 3 点钟方向、顺时针为正 → 12 点 = -90°
-        float start = centerDeg - spanDeg / 2f;
-        if (conf.showTrack && spanDeg > 0.5f) {
+        if (conf.showTrack) {
             int alpha = (int) (Color.alpha(color) * 0.15f) & 0xFF;
             paint.setColor((color & 0x00FFFFFF) | (alpha << 24));
-            canvas.drawArc(ringRect, start - 90f, spanDeg, false, paint);
+            // 分段弧轨道用平头，避免相邻段圆头在接缝处叠加出深色斑
+            paint.setStrokeCap(fullCircle ? Paint.Cap.ROUND : Paint.Cap.BUTT);
+            canvas.drawArc(ringRect, startCanvas, spanDeg, false, paint);
         }
-        if (clamped > 0 && spanDeg > 0.5f) {
-            paint.setColor(color);
-            canvas.drawArc(ringRect, start - 90f, spanDeg * clamped / 4f, false, paint);
+        if (clamped <= 0) return;
+
+        paint.setColor(color);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        float progress = spanDeg * clamped / 4f;
+        if (fill == FILL_CCW) {
+            canvas.drawArc(ringRect, startCanvas + spanDeg, -progress, false, paint);
+        } else if (fill == FILL_SYM) {
+            float half = progress / 2f;
+            canvas.drawArc(ringRect, startCanvas, half, false, paint);
+            canvas.drawArc(ringRect, startCanvas + spanDeg, -half, false, paint);
+        } else {
+            canvas.drawArc(ringRect, startCanvas, progress, false, paint);
         }
     }
 
@@ -964,14 +1053,19 @@ public class SignalRingView extends View {
      * 覆盖当前配置全部启用源所需的外接半径（px，含 6dp 余量）。
      * 上界口径：假设所有启用源的档位均有效——档位出现/消失时窗口尺寸保持稳定不抖动
      * （drawRings 里 level&lt;0 的段虽然跳过，但占用位置的上界与此一致）。
-     * 层数与层内最大粗细均由 planLayers 决定（套环 3 层 / 半圆 2 层 / 三叉 1 层）。
+     * 层数与层内最大粗细由 planLayers / planTriLayers 决定（套环 3 层 / 半圆 2 层 / 三叉 1 层）。
      * MainHook 据此把悬浮窗从全屏收缩为挖孔附近的局部窗口。
      */
     public float requiredRadiusPx() {
         float density = getResources().getDisplayMetrics().density;
         float cursor = cutoutRadiusPx() + dp(EDGE_GAP_DP);
         int m = mask;
-        ArrayList<LayerPlan> layers = planLayers(enabledSources(m), ringOrder);
+        boolean[] en = enabledSources(m);
+        // 三叉星辉恒为单层（1/2/3 源都画同一圈），上界按开关启用源计算，
+        // 档位有无变化不会改变层数，窗口尺寸稳定。
+        ArrayList<LayerPlan> layers = isTriLayout(layoutMode)
+                ? planTriLayers(en)
+                : planLayers(en, ringOrder);
         float divW = dividerWidthDp * density;
         boolean drewAny = false;
         for (int li = 0; li < layers.size(); li++) {

@@ -466,6 +466,7 @@ class MainHook : XposedModule() {
             else -> cfg.sim2.strokeDp
         }
         val layers: List<List<Int>> = when (cfg.layoutMode) {
+            // 三叉星辉恒为单层（1/2/3 源都画同一圈），层内取启用源的最大粗细
             AnyCyCleConfig.LAYOUT_TRI, AnyCyCleConfig.LAYOUT_TRI_I ->
                 listOf(listOf(0, 1, 2).sortedBy { rank[it] })
             AnyCyCleConfig.LAYOUT_NESTED ->
@@ -510,7 +511,7 @@ class MainHook : XposedModule() {
         o.put("divColor", cfg.dividerColor)
         // 嵌套顺序（内 → 外），SignalRingView 按此从挖孔边缘向外堆叠
         o.put("order", JSONArray(cfg.ringOrder))
-        // 环布局（多源共环）：半圆 = SIM 组合环 + WiFi 套环；三叉 = 三源同环
+        // 环布局（多源共环）：半圆 = SIM 组合环 + WiFi 套环；三叉 = 固定几何（按可用源自适应三叉/左右半圆/整圆）
         o.put("layout", cfg.layoutMode)
         o.put("lrot", cfg.layoutRotationDeg.toDouble())
         o.put("lgap", cfg.layoutGapDeg.toDouble())
