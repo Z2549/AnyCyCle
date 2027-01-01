@@ -540,6 +540,23 @@ object IconHider {
     // stacked_mobile：HyperOS 双卡叠加信号图标（小米 15 实测实际显示走这个 slot）
     private val WIFI_SLOTS = setOf("wifi", "demo_wifi")
     private val MOBILE_SLOTS = setOf("mobile", "demo_mobile", "no_sim", "stacked_mobile")
+    private val MANAGED_SLOTS = listOf(
+        "wifi", "demo_wifi",
+        "mobile", "demo_mobile", "no_sim", "stacked_mobile",
+    )
+
+    /**
+     * 记录已见过的 MiuiStatusIconContainer（WeakReference 集合）。
+     * 用于 hideWifi/hideMobile 切换时主动刷新 ignoredSlots 并 requestLayout。
+     */
+    private val containers: MutableSet<View> = java.util.Collections.synchronizedSet(
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<View, Boolean>())
+    )
+
+    /** 被我们把 transitionAlpha 压到 0 的图标，解除隐藏时恢复 */
+    private val suppressedIcons: MutableSet<View> = java.util.Collections.synchronizedSet(
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<View, Boolean>())
+    )
 
     /** 诊断：记录系统实际使用过的图标 slot 名（限 60 条，用于定位 HyperOS 移动信号 slot） */
     private val seenSlots = LinkedHashSet<String>()
@@ -702,6 +719,262 @@ object IconHider {
 
         // 网络类型标识（"5G" 小字）隐藏：信号图标藏掉后它独立绘制、会遗留
         hookMobileTypeHide(module, hostClassLoader, logFn)
+
+        // HyperOS 4：锁屏 / 控制中心下拉过渡（fake 状态栏）的图标容器未配置 ignoredSlots，
+        // BLOCK_LIST 只走 IconManager.setBlocked，而现代 WiFi/信号 View 的 setBlocked 是空实现；
+        // 这里统一给所有 MiuiStatusIconContainer 注入当前隐藏 slot，确保测量/布局阶段就跳过它们。
+        hookStatusIconContainers(module, hostClassLoader, logFn)
+    }
+
+    /**
+     * 让所有 MiuiStatusIconContainer（主状态栏、锁屏、控制中心、下拉过渡 fake 状态栏）
+     * 的 ignoredSlots 始终同步 hideWifi/hideMobile 对应的 slot。
+     *
+     * 根因（HyperOS 4 MiuiSystemUI 反编译实测）：
+     *  - 主状态栏 MiuiPhoneStatusBarView 调 setIgnoredSlots(RIGHT_BLOCK_LIST)；
+     *  - QS 头部 / 控制中心调 setIgnoredSlots(CONTROL_CENTER_BLOCK_LIST)；
+     *  - 锁屏 MiuiKeyguardStatusBarView 与下拉过渡 ControlCenterFakeStatusIcons 从未设置 ignoredSlots；
+     *  - ModernStatusBarWifiView / ModernStatusBarMobileView 的 setBlocked() 是空实现，
+     *    所以仅靠 setBlockList(BLOCK_LIST) 藏不住它们。
+     * 在 onMeasure / onLayout 前直接同步到容器的 ignoredSlots，不依赖系统各处是否记得设置；
+     * 隐藏开关切换时由 refreshContainers 触发重新布局。
+     */
+    private fun hookStatusIconContainers(
+        module: XposedInterface,
+        hostClassLoader: ClassLoader,
+        logFn: (Int, String, Throwable?) -> Unit,
+    ) {
+        val cls = try {
+            hostClassLoader.loadClass("com.android.systemui.statusbar.views.MiuiStatusIconContainer")
+        } catch (_: Throwable) {
+            null
+        }
+        if (cls == null) {
+            logFn(Log.WARN, "MiuiStatusIconContainer not found; keyguard/cc icon hide unavailable", null)
+            return
+        }
+        var hooked = 0
+
+        // 1) 构造完成即注入隐藏 slot：覆盖锁屏、下拉过渡 fake 状态栏等从未调用 setIgnoredSlots 的容器
+        for (ctor in cls.declaredConstructors) {
+            try {
+                module.hook(ctor)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(object : XposedInterface.Hooker {
+                        override fun intercept(chain: XposedInterface.Chain): Any? {
+                            val result = chain.proceed()
+                            val self = chain.getThisObject() as? View
+                            if (self != null) {
+                                containers.add(self)
+                                syncContainerIgnoredSlots(self)
+                                suppressHiddenIcons(self)
+                            }
+                            return result
+                        }
+                    })
+                hooked++
+            } catch (t: Throwable) {
+                logFn(Log.WARN, "hook MiuiStatusIconContainer ctor failed", t)
+            }
+        }
+
+        // 2) 系统调用 setIgnoredSlots/addIgnoredSlots 时合并我们的隐藏 slot，避免被覆盖
+        for (method in cls.declaredMethods) {
+            if ((method.name == "addIgnoredSlots" || method.name == "setIgnoredSlots") &&
+                paramsMatch(method, List::class.java)
+            ) {
+                try {
+                    module.hook(method)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(object : XposedInterface.Hooker {
+                            override fun intercept(chain: XposedInterface.Chain): Any? {
+                                val self = chain.getThisObject() as? View
+                                val incoming = chain.getArg(0) as? List<*>
+                                val merged = mergeHiddenSlots(incoming)
+                                val result = if (merged != null) {
+                                    chain.proceed(arrayOf<Any?>(merged))
+                                } else {
+                                    chain.proceed()
+                                }
+                                if (self != null) {
+                                    containers.add(self)
+                                    if (syncContainerIgnoredSlots(self)) self.requestLayout()
+                                    suppressHiddenIcons(self)
+                                }
+                                return result
+                            }
+                        })
+                    hooked++
+                } catch (t: Throwable) {
+                    logFn(Log.WARN, "hook ${method.name} failed", t)
+                }
+            }
+        }
+
+        // 3) 图标子 View 加入 / 尺寸变化时同步：ignoredSlots 负责布局过滤，
+        //    transitionAlpha=0 防止系统在下拉过渡等动画期间继续把它画出来
+        for (method in cls.declaredMethods) {
+            val isAdded = method.name == "onViewAdded" && paramsMatch(method, View::class.java)
+            val isMeasure = method.name == "onMeasure" &&
+                paramsMatch(method, Integer.TYPE, Integer.TYPE)
+            val isLayout = method.name == "onLayout" &&
+                paramsMatch(
+                    method,
+                    java.lang.Boolean.TYPE,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE,
+                )
+            if (!isAdded && !isMeasure && !isLayout) continue
+            if (isAdded) {
+                try {
+                    module.hook(method)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(object : XposedInterface.Hooker {
+                            override fun intercept(chain: XposedInterface.Chain): Any? {
+                                val result = chain.proceed()
+                                val self = chain.getThisObject() as? View
+                                if (self != null) {
+                                    containers.add(self)
+                                    syncContainerIgnoredSlots(self)
+                                    suppressHiddenIcons(self)
+                                }
+                                (chain.getArg(0) as? View)?.let { suppressHiddenIcon(it) }
+                                return result
+                            }
+                        })
+                    hooked++
+                } catch (t: Throwable) {
+                    logFn(Log.WARN, "hook onViewAdded failed", t)
+                }
+            } else {
+                hookBefore(module, method, logFn) { chain ->
+                    val self = chain.getThisObject() as? View ?: return@hookBefore null
+                    containers.add(self)
+                    syncContainerIgnoredSlots(self)
+                    suppressHiddenIcons(self)
+                    null
+                }
+                hooked++
+            }
+        }
+        logFn(Log.WARN, "MiuiStatusIconContainer hook hooked=$hooked", null)
+    }
+
+    private fun wantHideSlot(slot: String): Boolean =
+        shouldHide(slot)
+
+    private fun mergeHiddenSlots(incoming: List<*>?): ArrayList<Any>? {
+        val out = ArrayList<Any>((incoming?.size ?: 0) + MANAGED_SLOTS.size)
+        if (incoming != null) {
+            for (item in incoming) {
+                if (item != null) out.add(item)
+            }
+        }
+        var changed = false
+        for (slot in MANAGED_SLOTS) {
+            if (wantHideSlot(slot) && !out.contains(slot)) {
+                out.add(slot)
+                changed = true
+            }
+        }
+        return if (changed) out else null
+    }
+
+    /**
+     * 把当前 hideWifi/hideMobile 对应 slot 合并进容器的 ignoredSlots，
+     * 只增删我们托管的 slot，保留系统自带的屏蔽项。返回列表是否发生变化。
+     */
+    private fun syncContainerIgnoredSlots(container: Any): Boolean {
+        return try {
+            val raw = getField(container, "ignoredSlots") as? MutableList<*> ?: return false
+            @Suppress("UNCHECKED_CAST")
+            val list = raw as MutableList<Any>
+            var changed = false
+            for (slot in MANAGED_SLOTS) {
+                val want = wantHideSlot(slot)
+                val has = list.contains(slot)
+                if (want && !has) {
+                    list.add(slot)
+                    changed = true
+                } else if (!want && has) {
+                    list.remove(slot)
+                    changed = true
+                }
+            }
+            changed
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 容器内属于隐藏 slot 的图标：把 transitionAlpha 压到 0，防止下拉/解锁过渡动画期间漏画 */
+    private fun suppressHiddenIcons(container: View) {
+        val vg = container as? android.view.ViewGroup ?: return
+        for (i in 0 until vg.childCount) {
+            suppressHiddenIcon(vg.getChildAt(i))
+        }
+    }
+
+    private fun suppressHiddenIcon(icon: View) {
+        try {
+            val slot = try {
+                icon.javaClass.getMethod("getSlot").invoke(icon) as? String
+            } catch (_: Throwable) {
+                null
+            } ?: return
+            if (wantHideSlot(slot)) {
+                if (transitionAlphaOf(icon) != 0f) {
+                    setTransitionAlpha(icon, 0f)
+                    suppressedIcons.add(icon)
+                }
+            } else if (suppressedIcons.remove(icon)) {
+                setTransitionAlpha(icon, 1f)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun transitionAlphaOf(v: View): Float {
+        return try {
+            v.transitionAlpha
+        } catch (_: Throwable) {
+            1f
+        }
+    }
+
+    private fun setTransitionAlpha(v: View, alpha: Float) {
+        try {
+            v.transitionAlpha = alpha
+        } catch (_: Throwable) {
+            try {
+                View::class.java.getMethod("setTransitionAlpha", Float::class.javaPrimitiveType)
+                    .invoke(v, alpha)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 隐藏开关变化后，让已存在的图标容器重新测量/布局，使 ignoredSlots 生效 */
+    private fun refreshContainers() {
+        try {
+            val snapshot = synchronized(containers) { containers.toList() }
+            if (snapshot.isEmpty()) return
+            val task = Runnable {
+                for (c in snapshot) {
+                    try {
+                        val changed = syncContainerIgnoredSlots(c)
+                        suppressHiddenIcons(c)
+                        if (changed) c.requestLayout()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                task.run()
+            } else {
+                Handler(Looper.getMainLooper()).post(task)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     /**
@@ -904,6 +1177,7 @@ object IconHider {
             cfg.hideIcons && (cfg.displayMask and AnyCyCleConfig.BIT_SIM2) != 0
         // HyperOS 主路径：BLOCK_LIST（ControllerImpl hook 为 AOSP 兜底路径）
         if (blockListReady) applyBlockList()
+        refreshContainers()
     }
 
     private fun shouldHide(slot: String): Boolean = when (slot) {
